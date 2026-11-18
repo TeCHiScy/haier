@@ -4,12 +4,17 @@ from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import DOMAIN, SUPPORTED_PLATFORMS, FILTER_TYPE_EXCLUDE, FILTER_TYPE_INCLUDE, TOKEN_BUFFER_INTERVAL
-from .core.client import APP_SOURCE_OAUTH, HaierClient, HaierClientException, TokenInfo
+from .const import (
+    DOMAIN,
+    FILTER_TYPE_EXCLUDE,
+    SUPPORTED_PLATFORMS,
+    TOKEN_BUFFER_INTERVAL,
+)
+from .core.client import APP_SOURCE_OAUTH, HaierClient, HaierClientException
 from .core.config import (
     AccountConfig,
     DeviceFilterConfig,
@@ -45,7 +50,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     try:
         hass.data[DOMAIN]['cancel_token_updater'] = await token_updater(hass, entry)
     except HaierClientException as err:
-        raise ConfigEntryNotReady('Haier authentication failed') from err
+        # refresh_token 失效（如 43005）：交给 HA 走重新认证，而不是无限重试 setup
+        raise ConfigEntryAuthFailed(f'Haier authentication failed: {err}') from err
 
     account_cfg = AccountConfig(hass, entry)
     preferences_cfg = PreferencesConfig(hass, entry)
@@ -55,7 +61,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     hass.data[DOMAIN]['ignore_device_offline'] = preferences_cfg.ignore_device_offline
 
     devices = await client.get_devices()
-    _LOGGER.info('共获取到{}个设备'.format(len(devices)))
+    _LOGGER.info(f'共获取到{len(devices)}个设备')
     hass.data[DOMAIN]['devices'] = devices
 
     await hass.config_entries.async_forward_entry_setups(entry, SUPPORTED_PLATFORMS)
@@ -117,7 +123,7 @@ async def _try_update_oauth_token(hass: HomeAssistant, entry: ConfigEntry, cfg: 
     cfg.save()
     _OAUTH_REFRESHED_AT[entry.entry_id] = now
 
-    _LOGGER.info('web-auth token refreshed, expires_in={}'.format(token_info.expires_in))
+    _LOGGER.info(f'web-auth token refreshed, expires_in={token_info.expires_in}')
 
     return True
 
@@ -170,11 +176,13 @@ async def token_updater(hass: HomeAssistant, entry: ConfigEntry):
             else:
                 _LOGGER.debug('token is valid')
         except ConfigEntryAuthFailed:
-            # 续期失败且 token 已过期：让用户重新授权，别静默空转
+            # 网页授权 token 续期失败且已过期：让用户重新授权，别静默空转
             _LOGGER.warning('token expired, starting re-authorization')
             entry.async_start_reauth(hass)
-        except HaierClientException:
-            _LOGGER.warning('token refresh authentication failed')
+        except HaierClientException as err:
+            _LOGGER.warning('token refresh authentication failed: %s', err)
+            # 后台任务里的异常不会被 HA 接管，显式触发重新认证（HA 会提示用户重新登录）
+            entry.async_start_reauth(hass)
         except Exception:
             _LOGGER.exception('token update failed')
 
@@ -215,14 +223,14 @@ async def entry_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None
 async def async_remove_config_entry_device(hass: HomeAssistant, config: ConfigEntry, device: DeviceEntry) -> bool:
     device_id = list(device.identifiers)[0][1]
 
-    _LOGGER.info('Device [{}] removing...'.format(device_id))
+    _LOGGER.info(f'Device [{device_id}] removing...')
 
     for device in hass.data[DOMAIN]['devices']:
         if device.id.lower() == device_id:
             target_device = device
             break
     else:
-        _LOGGER.error('Device [{}] not found'.format(device_id))
+        _LOGGER.error(f'Device [{device_id}] not found')
         return False
 
     cfg = DeviceFilterConfig(hass, config)
@@ -233,7 +241,7 @@ async def async_remove_config_entry_device(hass: HomeAssistant, config: ConfigEn
 
     cfg.save()
 
-    _LOGGER.info('Device [{}] removed'.format(device_id))
+    _LOGGER.info(f'Device [{device_id}] removed')
 
     return True
 
